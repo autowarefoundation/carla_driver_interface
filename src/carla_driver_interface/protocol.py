@@ -146,11 +146,11 @@ def __getattr__(name: str) -> Any:
 
 
 #: NVlabs/alpasim revision the contract was vendored from (proto/README.md).
-ALPASIM_REV = "68709245a5dc0f2eda4f8cb2c3aa8cbdfa913043"
+ALPASIM_REV = "8f5b8941db56cf3aaaa6bfdb5f5a565ed35fc90d"
 
 #: ``alpasim_grpc``'s package version at :data:`ALPASIM_REV`, which upstream reports
 #: as its API version (``alpasim_grpc.API_VERSION_MESSAGE``).
-ALPASIM_API_VERSION = common_pb2.VersionId.APIVersion(major=0, minor=55, patch=0)
+ALPASIM_API_VERSION = common_pb2.VersionId.APIVersion(major=0, minor=57, patch=0)
 
 #: The service this package speaks; asserted by the tests so it never forks.
 EGODRIVER_SERVICE_FULL_NAME = "egodriver.EgodriverService"

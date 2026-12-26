@@ -373,7 +373,7 @@ def test_version_reports_the_policy(transport: Transport) -> None:
     with transport.serve(ConstantSpeedPolicy()) as channel:
         version = EgodriverServiceStub(channel).get_version(Empty())
     assert version.version_id.startswith("constant_speed-carla-driver-interface-")
-    assert (version.grpc_api_version.major, version.grpc_api_version.minor) == (0, 55)
+    assert (version.grpc_api_version.major, version.grpc_api_version.minor) == (0, 57)
 
 
 def test_rendered_lanes_sit_where_the_geometry_says() -> None:
@@ -405,3 +405,42 @@ def test_policies_load_by_name_or_import_path() -> None:
     for bad in ("no_such_policy", "no.such.module:Policy", "math:pi"):
         with pytest.raises(ValueError):
             load_policy(bad)
+
+
+class _KeepsSessions(BaseDriver):
+    name = "keeps_sessions"
+
+    def __init__(self) -> None:
+        self.sessions: list[SessionState] = []
+
+    def on_session_start(self, session: SessionState) -> None:
+        self.sessions.append(session)
+
+    def drive(self, ctx: DriveContext) -> DriveResult:  # pragma: no cover
+        raise AssertionError
+
+
+def test_the_session_carries_the_declared_vehicle(transport: Transport) -> None:
+    """alpasim's ``VehicleDefinition`` box: its size, and its centre in the rig."""
+    request = DriveSessionRequest(session_uuid="s")
+    vehicle = request.rollout_spec.vehicle
+    vehicle.bounding_box.size_x, vehicle.bounding_box.size_y = 3.8, 1.97
+    vehicle.bounding_box.size_z = 1.5
+    vehicle.rig_to_bounding_box.vec.x = 1.58
+    vehicle.rig_to_bounding_box.vec.z = 0.75
+    policy = _KeepsSessions()
+    with transport.serve(policy) as channel:
+        stub = EgodriverServiceStub(channel)
+        stub.start_session(request, timeout=10)
+        stub.start_session(DriveSessionRequest(session_uuid="bare"), timeout=10)
+    declared, bare = policy.sessions
+    assert declared.bounding_box is not None
+    assert (declared.bounding_box.size_x, declared.bounding_box.size_z) == (
+        pytest.approx(3.8),
+        pytest.approx(1.5),
+    )
+    assert declared.rig_to_bounding_box is not None
+    np.testing.assert_allclose(declared.rig_to_bounding_box.position, [1.58, 0, 0.75])
+    np.testing.assert_allclose(declared.rig_to_bounding_box.quat_xyzw, [0, 0, 0, 1])
+    # A runtime that declares no vehicle (alpasim before 0.57) leaves both unset.
+    assert bare.bounding_box is None and bare.rig_to_bounding_box is None

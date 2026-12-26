@@ -31,7 +31,7 @@ import tempfile
 from pathlib import Path
 
 #: Upstream revision the vendored alpasim ``.proto`` files were copied from.
-ALPASIM_REV = "68709245a5dc0f2eda4f8cb2c3aa8cbdfa913043"
+ALPASIM_REV = "8f5b8941db56cf3aaaa6bfdb5f5a565ed35fc90d"
 
 #: Revision of this repository the ``carla_driver`` extension proto was taken from
 #: before it was maintained here (see ``proto/README.md``).
@@ -47,6 +47,7 @@ OUTPUT_DIR = _REPO_ROOT / "src" / "carla_driver_interface" / "_proto"
 PROTO_FILES = (
     "alpasim_grpc/v0/common.proto",
     "alpasim_grpc/v0/sensorsim.proto",
+    "alpasim_grpc/v0/traffic.proto",
     "alpasim_grpc/v0/egodriver.proto",
     "carla_driver/v0/carla_driver.proto",
 )

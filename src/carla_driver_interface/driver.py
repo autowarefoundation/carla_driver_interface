@@ -32,6 +32,7 @@ from numpy.typing import NDArray
 from .geometry import Pose, Trajectory
 from .hdmap import MapFiles, StopLine
 from .protocol import (
+    AABB,
     AvailableCamera,
     CarlaRendererData,
     DynamicState,
@@ -126,6 +127,15 @@ class SessionState:
     #: z along the optical axis), whatever the client spoke.
     #: :func:`~carla_driver_interface.geometry.optical_to_body` gives the body's.
     cameras: Dict[str, AvailableCamera]
+    #: The ego's bounding box as the runtime declares it
+    #: (``VehicleDefinition.bounding_box``): its full size, in metres, along its own
+    #: x, y and z.  ``None`` when the runtime declares none.
+    bounding_box: Optional[AABB] = None
+    #: Where that box sits on the ego (``VehicleDefinition.rig_to_bounding_box``):
+    #: the active ``rig -> bounding box`` transform to the box's centre, in the rig
+    #: frame the cameras' ``rig_to_camera`` uses.  ``None`` when the runtime
+    #: declares none.
+    rig_to_bounding_box: Optional[Pose] = None
 
     #: Bounded history per sensor, by logical id, oldest first; ``[]`` for every
     #: declared camera before its first frame (a LiDAR, which the contract has no

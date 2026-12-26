@@ -145,11 +145,20 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
                     f"Session {request.session_uuid} already exists.",
                 )
             cameras = {cam.logical_id: cam for cam in declared}
+            vehicle = request.rollout_spec.vehicle
             session = SessionState(
                 uuid=request.session_uuid,
                 seed=int(request.random_seed),
                 scene_id=request.debug_info.scene_id,
                 cameras=cameras,
+                bounding_box=(
+                    vehicle.bounding_box if vehicle.HasField("bounding_box") else None
+                ),
+                rig_to_bounding_box=(
+                    Pose.from_proto(vehicle.rig_to_bounding_box)
+                    if vehicle.HasField("rig_to_bounding_box")
+                    else None
+                ),
                 frame_history={logical_id: [] for logical_id in cameras},
             )
             self._sessions[request.session_uuid] = session

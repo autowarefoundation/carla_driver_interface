@@ -9,7 +9,7 @@ has to depend on alpasim's distribution.
 
 | Directory | Upstream | Pinned revision | Upstream path |
 | --- | --- | --- | --- |
-| `alpasim_grpc/` | [NVlabs/alpasim](https://github.com/NVlabs/alpasim) | `68709245a5dc0f2eda4f8cb2c3aa8cbdfa913043` | `src/grpc/alpasim_grpc/v0/` |
+| `alpasim_grpc/` | [NVlabs/alpasim](https://github.com/NVlabs/alpasim) | `8f5b8941db56cf3aaaa6bfdb5f5a565ed35fc90d` | `src/grpc/alpasim_grpc/v0/` |
 | `carla_driver/` | this repository, as of carla-driver-interface 0.1.0 | `af1dcd3d3ddae7739f811e414a642d72d0440386` | `proto/carla_driver/v0/` |
 
 Both are Apache-2.0; see `LICENSE.alpasim`.
@@ -39,8 +39,10 @@ Only the transitive closure of the two entry points is vendored:
 ```
 egodriver.proto              carla_driver.proto
 ├── common.proto             ├── common.proto
-└── sensorsim.proto          ├── egodriver.proto
-    └── common.proto         └── sensorsim.proto
+├── sensorsim.proto          ├── egodriver.proto
+│   └── common.proto         └── sensorsim.proto
+└── traffic.proto
+    └── common.proto
 ```
 
 `carla_driver.proto` defines the CARLA-specific messages that ride inside the two `bytes`

@@ -54,6 +54,9 @@ def test_every_contract_rpc_is_generated() -> None:
         "submit_egomotion_observation",
         "submit_route",
         "submit_recording_ground_truth",
+        "submit_vectorized_observation",
+        "submit_navigation",
+        "prepare_camera_buffers",
         "drive",
         "get_version",
     }
@@ -77,7 +80,12 @@ def test_stub_and_servicer_are_available() -> None:
 def test_vendored_protos_are_present() -> None:
     proto_dir = _PROTO_ROOT / "alpasim_grpc" / "v0"
     names = {path.name for path in proto_dir.glob("*.proto")}
-    assert names == {"common.proto", "sensorsim.proto", "egodriver.proto"}
+    assert names == {
+        "common.proto",
+        "sensorsim.proto",
+        "traffic.proto",
+        "egodriver.proto",
+    }
 
 
 def test_vendored_protos_keep_their_licence_header() -> None:

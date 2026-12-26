@@ -255,7 +255,7 @@ message CarlaDriveSessionInfo {
   // Longitudinal offset from the CARLA actor origin to the alpasim rig origin
   // (rear axle centre projected to the ground), in metres.
   float rear_axle_offset_m = 6;
-  repeated nre.grpc.protos.sensorsim.AvailableCamerasReturn.AvailableCamera cameras = 7;
+  repeated nurec.grpc.protos.sensorsim.AvailableCamerasReturn.AvailableCamera cameras = 7;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
