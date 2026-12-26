@@ -111,6 +111,11 @@ A camera's mount is `session.cameras[logical_id].rig_to_camera`: the pose of its
 renderers declare it, whichever runtime drives the policy. `geometry.optical_to_body`
 gives the camera body's pose (x along the optical axis, y left, z up).
 
+The ego's own box is `session.bounding_box` (its full size along x, y, z) and
+`session.rig_to_bounding_box` (the box centre's pose in the rig), alpasim's
+`VehicleDefinition.bounding_box` and `rig_to_bounding_box`; both are `None` when the
+runtime declares no vehicle.
+
 ## Testing a policy without CARLA
 
 ```console
