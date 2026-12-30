@@ -1,5 +1,5 @@
-"""``carla-driver-interface``: serve a policy, drive one without CARLA, or package one
-as an alpasim driver."""
+"""``carla-driver-interface``: serve a policy, drive one without CARLA, or package and
+run one as an alpasim driver."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from .alpasim import (
     write_build_context,
     write_wizard_config,
 )
+from .alpasim_run import RunError, driver_name, load_driver_file, run
 from .policies import POLICY_REGISTRY, load_policy
 from .server import run_server
 from .service import SERVICE_MODES
@@ -183,7 +184,64 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     wizard.add_argument("--max-workers", type=int, default=8)
 
-    args = parser.parse_args(argv)
+    runner = alpasim_commands.add_parser(
+        "run",
+        help="run a policy in alpasim, from its driver file",
+        usage="%(prog)s [options] DRIVER_FILE [KEY=VALUE ...]",
+        description="Run a policy in alpasim as its driver service, from a driver "
+        "file (YAML) that says what the run needs. Sets up alpasim at the commit this "
+        "version is tested with, downloads the file's files, builds the policy's "
+        "image, writes the wizard's driver config and starts the wizard; later runs "
+        "reuse what is there.",
+        epilog="Any KEY=VALUE goes to alpasim's wizard, e.g. wizard.run_method=NONE "
+        "to write the run's configs without starting it.",
+    )
+    runner.add_argument("driver_file", type=Path, help="the policy's driver file")
+    runner.add_argument(
+        "--policy-arg",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="set an argument of the policy, over the file's (repeatable)",
+    )
+    runner.add_argument(
+        "--scene",
+        action="append",
+        default=[],
+        metavar="ID",
+        help="a scene to run, instead of the file's (repeatable)",
+    )
+    runner.add_argument(
+        "-o",
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="the run's directory (default: outputs/alpasim/<name>/<time>)",
+    )
+    runner.add_argument(
+        "--alpasim-root",
+        type=Path,
+        default=None,
+        help="an alpasim checkout to use as it is (default: one kept in ~/.cache)",
+    )
+    runner.add_argument(
+        "--carla-driver-interface",
+        dest="carla_driver_interface",
+        default=None,
+        metavar="REQUIREMENT",
+        help="how to install this package in the image (default: this version from "
+        "PyPI); a local checkout works too",
+    )
+
+    # The wizard's overrides may come anywhere, so they are what is left over.
+    args, extra = parser.parse_known_args(argv)
+    if args.command == "alpasim" and args.alpasim_command == "run":
+        bad = next((item for item in extra if "=" not in item or item[0] == "-"), None)
+        if bad is not None:
+            runner.error(f"{bad!r} is neither an option nor an override (KEY=VALUE)")
+        args.overrides = extra
+    elif extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
     handlers: List[logging.Handler] = [logging.StreamHandler()]
     if args.command == "serve" and args.log_file is not None:
         args.log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -235,6 +293,8 @@ def _serve(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
 def _alpasim(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     if args.alpasim_command == "wizard-config":
         return _wizard_config(parser, args)
+    if args.alpasim_command == "run":
+        return _run(parser, args)
 
     spec = ImageSpec(
         policy=args.policy,
@@ -260,6 +320,30 @@ def _alpasim(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
         )
         return exc.returncode
     print(f"built {args.tag} (context: {context_dir})")
+    return 0
+
+
+def _run(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    path = args.driver_file.expanduser()
+    try:
+        driver = load_driver_file(path)
+        driver.policy_args.update(parse_policy_args(args.policy_arg))
+    except (OSError, ValueError) as exc:
+        parser.error(f"{path}: {exc}")
+    try:
+        output = run(
+            driver,
+            driver_name(path),
+            output=args.output_dir,
+            scenes=args.scene,
+            overrides=args.overrides,
+            alpasim_root=args.alpasim_root,
+            carla_driver_interface=args.carla_driver_interface,
+        )
+    except RunError as exc:
+        print(f"carla-driver-interface alpasim run: {exc}", file=sys.stderr)
+        return 1
+    print(output)
     return 0
 
 

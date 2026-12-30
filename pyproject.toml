@@ -25,6 +25,8 @@ dependencies = [
     # Rotations (Rotation, Slerp) for the geometry module.
     "scipy>=1.8",
     "pillow>=10.0",
+    # Reads the driver file of `alpasim run`; Pyodide ships it.
+    "pyyaml>=6",
 ]
 
 [project.scripts]
@@ -49,8 +51,6 @@ dev = [
     "pytest>=8",
     "ruff>=0.7",
     "mypy>=1.11",
-    # Reads back the wizard config `alpasim wizard-config` writes.
-    "pyyaml>=6",
     "types-pyyaml",
 ]
 
