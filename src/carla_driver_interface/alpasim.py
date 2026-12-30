@@ -373,6 +373,8 @@ class WizardDriverConfig:
     #: ``pull_policy`` for the image: ``missing`` uses a local build as is.
     pull_policy: str = "missing"
     max_workers: int = 8
+    #: More of alpasim's ``runtime`` settings, merged over what the cameras set.
+    runtime: Dict[str, Any] = field(default_factory=dict)
 
     def command(self) -> List[str]:
         """The driver service's command; alpasim joins it with spaces for ``bash -c``."""
@@ -434,6 +436,7 @@ class WizardDriverConfig:
             # NRE's ego masks (the recorded vehicle's hood, per camera) are drawn
             # for the recorded cameras, not for a camera redefined here.
             runtime.setdefault("simulation_config", {})["ego_mask_rig_config_id"] = None
+        _merge(runtime, self.runtime)
         if runtime:
             services["runtime"] = runtime
         return {
@@ -445,6 +448,16 @@ class WizardDriverConfig:
             + header
             + _yaml(services),
         }
+
+
+def _merge(base: Dict[str, Any], over: Mapping[str, Any]) -> None:
+    """Merge *over* into *base*, mappings key by key and anything else replaced."""
+    for key, value in over.items():
+        current = base.get(key)
+        if isinstance(current, dict) and isinstance(value, Mapping):
+            _merge(current, value)
+        else:
+            base[key] = value
 
 
 def write_wizard_config(config: WizardDriverConfig, out_dir: Path) -> List[Path]:
