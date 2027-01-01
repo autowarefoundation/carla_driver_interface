@@ -41,6 +41,16 @@ enum TrafficLightState {
   TRAFFIC_LIGHT_STATE_OFF = 5;
 }
 
+// The way an arrow lamp of a traffic light points, as a Lanelet2 light bulb's
+// `arrow` names it (`up` is STRAIGHT). A light that lets a turn go while its
+// round lamp is red lights the arrow of that turn green.
+enum TrafficLightArrow {
+  TRAFFIC_LIGHT_ARROW_UNSPECIFIED = 0;
+  TRAFFIC_LIGHT_ARROW_LEFT = 1;
+  TRAFFIC_LIGHT_ARROW_RIGHT = 2;
+  TRAFFIC_LIGHT_ARROW_STRAIGHT = 3;
+}
+
 message CarlaWeather {
   float cloudiness = 1;
   float precipitation = 2;
@@ -131,6 +141,12 @@ message CarlaRendererData {
     bool control = 2;
   }
   Decisions decisions = 16;
+  // The arrow lamps lit green on the light that governs the ego, beside its
+  // round lamp's state in `ego_traffic_light`: each turn that may go, say on a
+  // red with a green arrow for the right turn. Empty when no arrow is lit or no
+  // light applies. A driver that does not read it sees the round lamp alone,
+  // and stops at a red.
+  repeated TrafficLightArrow ego_traffic_light_green_arrows = 17;
 }
 
 // One traffic light and its state at `CarlaRendererData.snapshot_timestamp_us`.
@@ -141,6 +157,8 @@ message TrafficLight {
   TrafficLightState state = 2;
   // Where traffic stops for this light: one point per lane it governs.
   repeated StopPoint stop_points = 3;
+  // The arrow lamps lit green, beside the round lamp's `state`.
+  repeated TrafficLightArrow green_arrows = 4;
 }
 
 // A stop position on one OpenDRIVE lane.

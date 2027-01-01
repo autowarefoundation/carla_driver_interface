@@ -35,6 +35,7 @@ from typing import Any, Dict, Literal, Optional, get_args
 
 import grpc
 import numpy as np
+from google.protobuf.message import Message
 
 from . import __version__
 from .contract import (
@@ -81,6 +82,7 @@ from .protocol import (
     VersionId,
     pack_debug_info,
     unpack_renderer_data,
+    warn_newer_fields,
 )
 
 logger = logging.getLogger(__name__)
@@ -115,6 +117,7 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
     def start_session(
         self, request: DriveSessionRequest, context: grpc.ServicerContext
     ) -> SessionRequestStatus:
+        warn_newer_fields(request, "the runtime")
         # An upstream alpasim runtime declares nothing and speaks alpasim's own
         # convention; a CARLA client that declares nothing predates revisions.
         try:
@@ -209,7 +212,7 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
     def submit_image_observation(
         self, request: RolloutCameraImage, context: grpc.ServicerContext
     ) -> Empty:
-        session = self._require_session(request.session_uuid, context)
+        session = self._require_session(request, context)
         image = request.camera_image
         if image.logical_id not in session.cameras:
             context.abort(
@@ -231,7 +234,7 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
     def submit_egomotion_observation(
         self, request: RolloutEgoTrajectory, context: grpc.ServicerContext
     ) -> Empty:
-        session = self._require_session(request.session_uuid, context)
+        session = self._require_session(request, context)
         new_poses = Trajectory.from_proto(request.trajectory)
 
         # Upstream sends dynamic states 1:1 with poses but does not require them;
@@ -260,7 +263,7 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
     def submit_route(
         self, request: RouteRequest, context: grpc.ServicerContext
     ) -> Empty:
-        session = self._require_session(request.session_uuid, context)
+        session = self._require_session(request, context)
         waypoints = request.route.waypoints
         with session.lock:
             session.route_waypoints_in_rig = (
@@ -275,7 +278,7 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
     def submit_recording_ground_truth(
         self, request: GroundTruthRequest, context: grpc.ServicerContext
     ) -> Empty:
-        session = self._require_session(request.session_uuid, context)
+        session = self._require_session(request, context)
         with session.lock:
             session.ground_truth_in_rig = Trajectory.from_proto(
                 request.ground_truth.trajectory
@@ -288,7 +291,7 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
     def drive(
         self, request: DriveRequest, context: grpc.ServicerContext
     ) -> DriveResponse:
-        session = self._require_session(request.session_uuid, context)
+        session = self._require_session(request, context)
         time_now_us = int(request.time_now_us)
         result, elapsed = self._decide(request, session)
         if not result.trajectory_in_rig and (
@@ -340,7 +343,7 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
         """Return the T4Scene outputs and vehicle command for this drive."""
         if self._mode != "carla":
             context.abort(grpc.StatusCode.UNIMPLEMENTED, "requires CARLA mode")
-        session = self._require_session(request.session_uuid, context)
+        session = self._require_session(request, context)
         result, elapsed = self._decide(request, session)
         if result.trajectory_in_rig and not (
             result.planning_output or result.control_output
@@ -367,7 +370,7 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
 
         Before the first legacy drive, the reply has ``NO_COMMAND``.
         """
-        session = self._require_session(request.session_uuid, context)
+        session = self._require_session(request, context)
         with session.lock:
             # Legacy clients only implement indicator values 0..3.
             indicator = session.turn_indicator
@@ -451,8 +454,11 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
             return self._maps[map_id]
 
     def _require_session(
-        self, uuid: str, context: grpc.ServicerContext
+        self, request: Message, context: grpc.ServicerContext
     ) -> SessionState:
+        """The session *request* names, after warning of fields newer than ours."""
+        warn_newer_fields(request, "the runtime")
+        uuid = request.session_uuid  # type: ignore[attr-defined]
         with self._sessions_lock:
             session = self._sessions.get(uuid)
         if session is None:

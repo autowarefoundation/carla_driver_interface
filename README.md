@@ -65,7 +65,10 @@ vehicle drives on reaches to the left and to the right of each point, square to 
 That road is every `road`, `highway` or `road_shoulder` lanelet (or one with
 `participant:vehicle=yes`), whichever way it runs, taken as one. A bicycle lane or a walkway is
 not part of it. A policy uses it to keep to the road. CARLA ground truth arrives in
-`ctx.renderer_data` (`None` when an alpasim runtime drives the policy).
+`ctx.renderer_data` (`None` when an alpasim runtime drives the policy). A light's arrow
+lamps lit green ride beside its round lamp's state: `ego_traffic_light_green_arrows` for the
+light that governs the ego, `TrafficLight.green_arrows` (and `StopLine.green_arrows`) for
+each light -- a red with a green arrow lets the turns it points go.
 
 A policy can also work the ego's turn indicators: `DriveResult(..., turn_indicator=TurnIndicator.ENABLE_LEFT)`
 (`carla_driver_interface.driver.TurnIndicator`). The values are Autoware's
@@ -309,6 +312,14 @@ Within one environment, depend on a range of one major
 
 The vendored alpasim contract is never edited; following a newer alpasim revision is a
 minor release when it is wire-compatible and a major one when it is not.
+
+A peer on newer protos than this side's -- a later carla-driver-interface, or an alpasim
+past the vendored revision -- sends fields this side has no definition for. They are kept
+aside and ignored, and the server logs a warning naming them (`protocol.warn_newer_fields`),
+once per message type, e.g. `the runtime sends fields this carla-driver-interface 2.13.0
+does not know: CarlaRendererData.17`: upgrade this side to read them. A client is told the
+same of a policy's debug payload (`unpack_debug_info`), and checks a response with
+`warn_newer_fields(response, "the policy")`.
 
 ## Development
 
