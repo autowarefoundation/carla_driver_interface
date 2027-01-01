@@ -35,6 +35,7 @@ from carla_driver_interface.protocol import (
     RolloutCameraImage,
     StopPoint,
     TrafficLight,
+    TrafficLightArrow,
     TrafficLightState,
     Vec3,
     pack_lidar_sweep,
@@ -143,6 +144,7 @@ def _light(signal: str = "5", lane_id: int = -1) -> TrafficLight:
     return TrafficLight(
         opendrive_id=signal,
         state=TrafficLightState.TRAFFIC_LIGHT_STATE_RED,
+        green_arrows=[TrafficLightArrow.TRAFFIC_LIGHT_ARROW_RIGHT],
         stop_points=[
             StopPoint(
                 road_id=3,
@@ -160,6 +162,7 @@ def test_a_light_resolves_to_the_formats_own_elements(tmp_path: Path) -> None:
 
     assert stop.traffic_light_id == "5"
     assert stop.state == TrafficLightState.TRAFFIC_LIGHT_STATE_RED
+    assert stop.green_arrows == (TrafficLightArrow.TRAFFIC_LIGHT_ARROW_RIGHT,)
     assert stop.position_local.tolist() == [9.0, -1.5, 0.0]
     # The lanelet only, not its boundaries; the kind prefix stripped.
     assert stop.lane_ids == ("100",)

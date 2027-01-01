@@ -35,7 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .protocol import TrafficLight, TrafficLightState
+from .protocol import TrafficLight, TrafficLightArrow, TrafficLightState
 
 __all__ = ["MapFiles", "StopLine"]
 
@@ -89,6 +89,8 @@ class StopLine:
     rule_ids: tuple[str, ...]
     #: The format's elements for the light itself (Lanelet2: its line strings).
     light_ids: tuple[str, ...]
+    #: The light's arrow lamps lit green, beside ``state`` (its round lamp).
+    green_arrows: tuple[TrafficLightArrow, ...] = ()
 
 
 class MapFiles:
@@ -174,6 +176,7 @@ class MapFiles:
                     StopLine(
                         traffic_light_id=light.opendrive_id,
                         state=light.state,
+                        green_arrows=tuple(light.green_arrows),
                         position_local=np.array([p.x, p.y, p.z], dtype=np.float64),
                         road_id=point.road_id,
                         section_id=point.section_id,
@@ -495,6 +498,7 @@ class _GivenLanelet2:
             StopLine(
                 traffic_light_id=light.opendrive_id,
                 state=light.state,
+                green_arrows=tuple(light.green_arrows),
                 position_local=np.array(
                     [
                         point.position_local.x,

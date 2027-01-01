@@ -18,11 +18,13 @@ data", not "the rollout is broken".
 from __future__ import annotations
 
 import importlib
+import importlib.metadata
 import logging
 from typing import TYPE_CHECKING, Any, Optional, Type, TypeVar
 
 import numpy as np
 from google.protobuf.message import DecodeError, Message
+from google.protobuf.unknown_fields import UnknownFieldSet
 from numpy.typing import NDArray
 
 # The generated modules themselves are public too, for code that works with them
@@ -80,6 +82,7 @@ CarlaWeather = carla_driver_pb2.CarlaWeather
 LidarSweep = carla_driver_pb2.LidarSweep
 StopPoint = carla_driver_pb2.StopPoint
 TrafficLight = carla_driver_pb2.TrafficLight
+TrafficLightArrow = carla_driver_pb2.TrafficLightArrow
 TrafficLightState = carla_driver_pb2.TrafficLightState
 VehicleCommand = carla_driver_pb2.VehicleCommand
 VehicleCommandRequest = carla_driver_pb2.VehicleCommandRequest
@@ -188,7 +191,9 @@ def unpack_renderer_data(
     payload: bytes,
 ) -> Optional[carla_driver_pb2.CarlaRendererData]:
     """Parse ``DriveRequest.renderer_data``; ``None`` if absent or foreign."""
-    return _unpack(payload, carla_driver_pb2.CarlaRendererData, "renderer_data")
+    return _unpack(
+        payload, carla_driver_pb2.CarlaRendererData, "renderer_data", "the runtime"
+    )
 
 
 def pack_debug_info(debug: carla_driver_pb2.CarlaDriveDebugInfo) -> bytes:
@@ -199,11 +204,93 @@ def pack_debug_info(debug: carla_driver_pb2.CarlaDriveDebugInfo) -> bytes:
 def unpack_debug_info(payload: bytes) -> Optional[carla_driver_pb2.CarlaDriveDebugInfo]:
     """Parse a policy's debug payload; ``None`` if absent or foreign."""
     return _unpack(
-        payload, carla_driver_pb2.CarlaDriveDebugInfo, "unstructured_debug_info"
+        payload,
+        carla_driver_pb2.CarlaDriveDebugInfo,
+        "unstructured_debug_info",
+        "the policy",
     )
 
 
-def _unpack(payload: bytes, message_type: Type[_M], field: str) -> Optional[_M]:
+def newer_fields(message: Message) -> list[str]:
+    """The fields of *message* this package's protos do not know, as paths.
+
+    A peer built on newer protos -- a later carla-driver-interface, or an
+    alpasim past :data:`ALPASIM_REV` -- sends fields this package has no
+    definition for; the parser keeps them aside, and nothing reads them. Each is
+    ``<message>.<field path>.<number>``, the number the wire gave it, e.g.
+    ``CarlaRendererData.traffic_lights.4``. Empty when it knows them all.
+    """
+    found: set[str] = set()
+    _newer_fields(message, message.DESCRIPTOR.name, found)
+    return sorted(found)
+
+
+def _newer_fields(message: Message, path: str, found: set[str]) -> None:
+    for entry in UnknownFieldSet(message):
+        found.add(f"{path}.{entry.field_number}")
+    for field, value in message.ListFields():
+        if field.message_type is None:
+            continue
+        name = f"{path}.{field.name}"
+        if field.message_type.GetOptions().map_entry:
+            # A map of messages holds them as its values; one of scalars, none.
+            entry_value = field.message_type.fields_by_name["value"]
+            value = value.values() if entry_value.message_type else ()
+        elif isinstance(value, Message):
+            value = (value,)
+        for item in value:
+            _newer_fields(item, name, found)
+
+
+#: The message types :func:`warn_newer_fields` is done with: it warned about
+#: one, or found its payload's extra bytes were not fields it lacks.
+_checked_newer: set[str] = set()
+
+
+def warn_newer_fields(
+    message: Message, peer: str, payload: Optional[bytes] = None
+) -> list[str]:
+    """Warn once per message type that *peer* sent fields of newer protos.
+
+    *peer* names the sender in the warning, e.g. ``"the runtime"``. With the
+    *payload* *message* was parsed from, a message whose known fields make up
+    all of it is passed over without looking into it (the walk of
+    :func:`newer_fields` costs milliseconds on a world's traffic lights). Returns
+    the fields warned about, empty when it does not warn.
+    """
+    kind = message.DESCRIPTOR.full_name
+    if kind in _checked_newer:
+        return []
+    if payload is not None:
+        known = type(message).FromString(payload)
+        known.DiscardUnknownFields()
+        if known.ByteSize() == len(payload):
+            return []
+    fields = newer_fields(message)
+    if payload is not None or fields:
+        _checked_newer.add(kind)
+    if fields:
+        logger.warning(
+            "%s sends fields this carla-driver-interface %s does not know: %s. "
+            "It speaks newer protos, and what those fields carry is ignored; "
+            "upgrade carla-driver-interface on this side to read them.",
+            peer,
+            _package_version(),
+            ", ".join(fields),
+        )
+    return fields
+
+
+def _package_version() -> str:
+    try:
+        return importlib.metadata.version("carla-driver-interface")
+    except importlib.metadata.PackageNotFoundError:  # pragma: no cover
+        return "(not installed)"
+
+
+def _unpack(
+    payload: bytes, message_type: Type[_M], field: str, peer: str
+) -> Optional[_M]:
     if not payload:
         return None
     message = message_type()
@@ -212,6 +299,7 @@ def _unpack(payload: bytes, message_type: Type[_M], field: str) -> Optional[_M]:
     except (DecodeError, UnicodeDecodeError):
         logger.debug("%s is not a %s; ignoring", field, message_type.__name__)
         return None
+    warn_newer_fields(message, peer, payload)
     return message
 
 
