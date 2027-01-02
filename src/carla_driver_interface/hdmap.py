@@ -91,6 +91,15 @@ _VEHICLE_SUBTYPES = frozenset(
 )
 #: Lanelets that touch side by side meet within this (m) along a ray across them.
 _TOUCH_M = 0.05
+#: The side (m) of the grid cells :meth:`_GivenLanelet2.roads_across` finds
+#: the lanelets near a point by. Only how fast it finds them: every lanelet
+#: in a cell is then tested against the point's box exactly as a scan of
+#: every lanelet would be, so the cells decide which lanelets are tested, not
+#: which pass. About a lane's length and the width of a measure across one.
+_EXTENT_CELL_M = 32.0
+#: How many points :meth:`MapFiles.drivable_extent` measures at once: bounds
+#: the arrays one batch builds, not what any point reads.
+_EXTENT_BATCH = 512
 
 
 @dataclass(frozen=True)
@@ -273,9 +282,10 @@ class MapFiles:
         normal = np.stack([-np.sin(heading), np.cos(heading)], axis=1)
         left = np.zeros(len(heading))
         right = np.zeros(len(heading))
-        for i in range(len(heading)):
-            lo, hi = geometry.road_across(xy[i], normal[i], reach_m)
-            left[i], right[i] = hi, -lo
+        for start in range(0, len(heading), _EXTENT_BATCH):
+            batch = slice(start, start + _EXTENT_BATCH)
+            lo, hi = geometry.roads_across(xy[batch], normal[batch], reach_m)
+            left[batch], right[batch] = hi, -lo
         return left, right
 
     def _lanelet2_geometry(self) -> _GivenLanelet2:
@@ -532,6 +542,23 @@ class _GivenLanelet2:
                 for i in self._drivable_ids
             ]
         ).reshape(-1, 4)
+        #: Each drivable lanelet's outline as edges, from ``(_edge_ax, _edge_ay)``
+        #: to ``(_edge_bx, _edge_by)``; lanelet ``k``'s are
+        #: ``_edge_start[k]:_edge_start[k + 1]``.
+        outlines = [self.lanelets[i][0] for i in self._drivable_ids]
+        self._edge_start = np.cumsum([0] + [len(o) for o in outlines])
+        a = np.concatenate(outlines) if outlines else np.zeros((0, 2))
+        b = (
+            np.concatenate([np.roll(o, -1, axis=0) for o in outlines])
+            if outlines
+            else np.zeros((0, 2))
+        )
+        self._edge_ax, self._edge_ay = a[:, 0].copy(), a[:, 1].copy()
+        self._edge_bx, self._edge_by = b[:, 0].copy(), b[:, 1].copy()
+        #: The drivable lanelets' boxes by the cells they meet.
+        self._grid = (
+            _LaneletGrid(self._drivable_box, _EXTENT_CELL_M) if outlines else None
+        )
         #: A light's stop point -> its lanelets and light elements; the points do
         #: not move, and every step asks again. The one thing that changes after
         #: the map is read; each entry is worked out from the map alone, so two
@@ -556,45 +583,97 @@ class _GivenLanelet2:
                 and np.linalg.norm(self._start(other) - end) < _JOIN_M
             ]
 
-    def road_across(
-        self, point: np.ndarray, normal: np.ndarray, reach_m: float
-    ) -> tuple[float, float]:
-        """The stretch of drivable road on the line ``point + t * normal``.
+    def roads_across(
+        self, points: np.ndarray, normals: np.ndarray, reach_m: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The stretch of drivable road on each line ``points[k] + t * normals[k]``.
 
-        ``(lo, hi)``: the ``t`` where it starts and ends around ``t = 0``,
-        within ``[-reach_m, reach_m]``; ``(0, 0)`` when ``point`` is on none.
+        ``(lo, hi)``, each ``(N,)``: the ``t`` where the stretch around
+        ``t = 0`` starts and ends, within ``[-reach_m, reach_m]``; ``0`` both
+        ways where a point is on none.
+
+        Each line is crossed with the outline of every drivable lanelet whose
+        box meets the box of the line's ``[-reach_m, reach_m]`` part (found
+        through :attr:`_grid`); even-odd, the crossings pair up, in order, into
+        the stretches inside each outline. Stretches that meet (lanelets side
+        by side) are one. All lines' crossings are worked out in one pass.
         """
-        x, y = float(point[0]), float(point[1])
-        nx, ny = float(normal[0]), float(normal[1])
-        ends = np.array(
-            [[x - reach_m * nx, y - reach_m * ny], [x + reach_m * nx, y + reach_m * ny]]
+        n = len(points)
+        lo_out = np.zeros(n)
+        hi_out = np.zeros(n)
+        if n == 0 or self._grid is None:
+            return lo_out, hi_out
+        px = points[:, 0]
+        py = points[:, 1]
+        nx = normals[:, 0]
+        ny = normals[:, 1]
+        # The box of each line's reach: its two ends, the lower and the higher.
+        x0, y0 = px - reach_m * nx, py - reach_m * ny
+        x1, y1 = px + reach_m * nx, py + reach_m * ny
+        box_lo_x, box_hi_x = np.minimum(x0, x1), np.maximum(x0, x1)
+        box_lo_y, box_hi_y = np.minimum(y0, y1), np.maximum(y0, y1)
+        point, lanelet = self._grid.near(box_lo_x, box_lo_y, box_hi_x, box_hi_y)
+        b = self._drivable_box[lanelet]
+        meets = (
+            (b[:, 0] <= box_hi_x[point])
+            & (box_lo_x[point] <= b[:, 2])
+            & (b[:, 1] <= box_hi_y[point])
+            & (box_lo_y[point] <= b[:, 3])
         )
-        lo_box, hi_box = ends.min(axis=0), ends.max(axis=0)
-        b = self._drivable_box
-        near = np.flatnonzero(
-            (b[:, 0] <= hi_box[0])
-            & (lo_box[0] <= b[:, 2])
-            & (b[:, 1] <= hi_box[1])
-            & (lo_box[1] <= b[:, 3])
+        point, lanelet = point[meets], lanelet[meets]
+        if not len(point):
+            return lo_out, hi_out
+        # Every edge of every (point, lanelet) pair, pairs in order.
+        first = self._edge_start[lanelet]
+        count = self._edge_start[lanelet + 1] - first
+        pair = np.repeat(np.arange(len(point)), count)
+        ends = np.cumsum(count)
+        edge = np.arange(len(pair)) - np.repeat(ends - count, count)
+        edge += np.repeat(first, count)
+        ax, ay = self._edge_ax[edge], self._edge_ay[edge]
+        bx, by = self._edge_bx[edge], self._edge_by[edge]
+        p = point[pair]
+        epx, epy, enx, eny = px[p], py[p], nx[p], ny[p]
+        # Which side of the line each end is on, half-open as the even-odd
+        # point test is: an edge crosses when its ends are on different sides,
+        # so a line through a vertex counts it once, however the vertex rounds.
+        side_a = enx * (ay - epy) - eny * (ax - epx)
+        side_b = enx * (by - epy) - eny * (bx - epx)
+        hit = (side_a > 0.0) != (side_b > 0.0)
+        pair, side_a, side_b = pair[hit], side_a[hit], side_b[hit]
+        ax, ay, bx, by = ax[hit], ay[hit], bx[hit], by[hit]
+        epx, epy, enx, eny = epx[hit], epy[hit], enx[hit], eny[hit]
+        f = side_a / (side_a - side_b)
+        qx = ax + f * (bx - ax)
+        qy = ay + f * (by - ay)
+        t = (qx - epx) * enx + (qy - epy) * eny
+        # Each pair's crossings in order; the first with the second, the third
+        # with the fourth, and so on (an odd last one pairs with none).
+        order = np.lexsort((t, pair))
+        pair, t = pair[order], t[order]
+        crossings = np.bincount(pair, minlength=len(point))
+        rank = np.arange(len(pair)) - np.repeat(
+            np.cumsum(crossings) - crossings, crossings
         )
-        spans: list[tuple[float, float]] = []
-        for i in near:
-            outline = self.lanelets[self._drivable_ids[i]][0]
-            spans += _spans_across(outline, (x, y), (nx, ny), reach_m)
-        if not spans:
-            return 0.0, 0.0
-        # Lanelets side by side share a bound: their spans meet, and are one.
-        spans.sort()
-        merged = [list(spans[0])]
-        for lo, hi in spans[1:]:
-            if lo <= merged[-1][1] + _TOUCH_M:
-                merged[-1][1] = max(merged[-1][1], hi)
-            else:
-                merged.append([lo, hi])
-        for lo, hi in merged:
-            if lo - _TOUCH_M <= 0.0 <= hi + _TOUCH_M:
-                return max(lo, -reach_m), min(hi, reach_m)
-        return 0.0, 0.0
+        starts = np.flatnonzero((rank % 2 == 0) & (rank + 1 < crossings[pair]))
+        t0, t1 = t[starts], t[starts + 1]
+        span_point = point[pair[starts]]
+        # A stretch wholly beyond the reach is none; one running past it ends there.
+        keep = ~((t1 < -reach_m) | (t0 > reach_m))
+        t0, t1, span_point = t0[keep], t1[keep], span_point[keep]
+        span_lo = np.where(-reach_m > t0, -reach_m, t0)
+        span_hi = np.where(reach_m < t1, reach_m, t1)
+        # Per point: its stretches, in order, merged where they meet.
+        cuts = np.flatnonzero(np.diff(span_point)) + 1
+        for k, los, his in zip(
+            span_point[np.r_[0, cuts]].tolist(),
+            np.split(span_lo, cuts),
+            np.split(span_hi, cuts),
+        ):
+            lo_out[k], hi_out[k] = _stretch_at_zero(
+                list(zip(los.tolist(), his.tolist())), reach_m
+            )
+        return lo_out, hi_out
 
     def _start(self, lanelet: str) -> np.ndarray:
         outline = self.lanelets[lanelet][0]
@@ -685,37 +764,121 @@ def _drivable(tags: dict[str, str]) -> bool:
     return tags.get("subtype", "road") in _VEHICLE_SUBTYPES
 
 
-def _spans_across(
-    outline: np.ndarray,
-    point: tuple[float, float],
-    normal: tuple[float, float],
-    reach_m: float,
-) -> list[tuple[float, float]]:
-    """Where the line ``point + t * normal`` is inside ``outline``: ``(t0, t1)`` spans.
+def _stretch_at_zero(
+    spans: list[tuple[float, float]], reach_m: float
+) -> tuple[float, float]:
+    """Of a line's stretches inside lanelets, ``(t0, t1)``, the one around ``t = 0``.
 
-    Even-odd: the line's crossings of the closed outline, in order, pair up
-    into the stretches inside it. Only crossings within ``reach_m`` count; a
-    stretch running past ``reach_m`` ends there.
+    Lanelets side by side share a bound: their stretches meet, and are one.
+    ``(0, 0)`` when none is around ``t = 0``.
     """
-    a = outline
-    b = np.roll(outline, -1, axis=0)
-    px, py = point
-    nx, ny = normal
-    # Which side of the line each vertex is on, half-open as the even-odd
-    # point test is: an edge crosses when its ends are on different sides, so
-    # a line through a vertex counts it once, however the vertex rounds.
-    side_a = nx * (a[:, 1] - py) - ny * (a[:, 0] - px)
-    side_b = nx * (b[:, 1] - py) - ny * (b[:, 0] - px)
-    hit = (side_a > 0.0) != (side_b > 0.0)
-    a, b, side_a, side_b = a[hit], b[hit], side_a[hit], side_b[hit]
-    q = a + (side_a / (side_a - side_b))[:, None] * (b - a)
-    crossings = np.sort((q[:, 0] - px) * nx + (q[:, 1] - py) * ny)
-    spans = []
-    for t0, t1 in zip(crossings[0::2], crossings[1::2]):
-        if t1 < -reach_m or t0 > reach_m:
-            continue
-        spans.append((float(max(t0, -reach_m)), float(min(t1, reach_m))))
-    return spans
+    spans.sort()
+    merged = [list(spans[0])]
+    for lo, hi in spans[1:]:
+        if lo <= merged[-1][1] + _TOUCH_M:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    for lo, hi in merged:
+        if lo - _TOUCH_M <= 0.0 <= hi + _TOUCH_M:
+            return max(lo, -reach_m), min(hi, reach_m)
+    return 0.0, 0.0
+
+
+class _LaneletGrid:
+    """Boxes by the square cells they meet, to find those near a query box fast.
+
+    A box that meets a query box shares a cell with it: each cell holds every
+    box that meets it, and a cell is ``floor((x - origin) / side)`` of each
+    coordinate, which never decreases as the coordinate grows. So the boxes in
+    a query's cells include every box that meets it; which of those do is the
+    caller's to test, and the cells change nothing but how many it tests.
+
+    Only cells that hold a box are kept. A query box over more cells than that
+    is given every box, as is any box not finite, so no query costs more than
+    testing every box would.
+    """
+
+    #: The most cells along either side: a wider map gets wider cells.
+    _MAX_CELLS = 1 << 20
+
+    def __init__(self, boxes: np.ndarray, side: float) -> None:
+        self._boxes = len(boxes)
+        finite = np.flatnonzero(np.isfinite(boxes).all(axis=1))
+        #: The boxes every query is given: those the grid cannot place.
+        self._always = np.setdiff1d(np.arange(len(boxes)), finite)
+        placed = boxes[finite]
+        self._origin = placed[:, :2].min(axis=0) if len(placed) else np.zeros(2)
+        extent = float((placed[:, 2:] - self._origin).max()) if len(placed) else 0.0
+        self._side = max(side, extent / (self._MAX_CELLS - 1))
+        lo = self._cell_of(placed[:, 0], placed[:, 1]).astype(np.int64)
+        hi = self._cell_of(placed[:, 2], placed[:, 3]).astype(np.int64)
+        self._top = hi.max(axis=0) if len(placed) else np.zeros(2, dtype=np.int64)
+        cells, rows = self._expand(lo, hi)
+        order = np.lexsort((rows, cells))
+        cells = cells[order]
+        #: The cells that hold a box, ascending, and each one's boxes, ascending:
+        #: cell ``_cells[k]`` holds ``_box[_start[k]:_start[k + 1]]``.
+        self._cells, first = np.unique(cells, return_index=True)
+        self._start = np.append(first, len(cells))
+        self._box = finite[rows[order]]
+
+    def _cell_of(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """The ``(N, 2)`` cell of each point, as floats: unbounded, maybe infinite."""
+        return np.floor((np.stack([x, y], axis=1) - self._origin) / self._side)
+
+    def _expand(self, lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Every ``(cell id, row)`` with ``lo[row] <= cell <= hi[row]``, rows in order."""
+        wide = hi - lo + 1
+        many = wide[:, 0] * wide[:, 1]
+        rows = np.repeat(np.arange(len(lo)), many)
+        within = np.arange(len(rows)) - np.repeat(np.cumsum(many) - many, many)
+        cx = lo[rows, 0] + within // wide[rows, 1]
+        cy = lo[rows, 1] + within % wide[rows, 1]
+        return cx * (self._top[1] + 1) + cy, rows
+
+    def near(
+        self, lo_x: np.ndarray, lo_y: np.ndarray, hi_x: np.ndarray, hi_y: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """``(query, box)`` for each box sharing a cell with each query box, in
+        order of query then box, each once. A query box with a coordinate that
+        is not a number meets no box, as no comparison with it holds."""
+        query = np.flatnonzero(
+            ~(np.isnan(lo_x) | np.isnan(lo_y) | np.isnan(hi_x) | np.isnan(hi_y))
+        )
+        lo = self._cell_of(lo_x[query], lo_y[query])
+        hi = self._cell_of(hi_x[query], hi_y[query])
+        # A query box wholly off the grid meets no box in it; the rest are
+        # clipped to it, and those over more cells than hold a box get every box.
+        on = np.all(hi >= 0, axis=1) & np.all(lo <= self._top, axis=1)
+        lo = np.clip(lo, 0, self._top)
+        hi = np.clip(hi, 0, self._top)
+        over = np.prod(hi - lo + 1, axis=1)
+        wide = on & (over > len(self._cells))
+        narrow = on & ~wide
+        owners = [np.repeat(query[wide], self._boxes)]
+        boxes = [np.tile(np.arange(self._boxes), int(wide.sum()))]
+        cells, rows = self._expand(
+            lo[narrow].astype(np.int64), hi[narrow].astype(np.int64)
+        )
+        k = np.searchsorted(self._cells, cells)
+        held = k < len(self._cells)
+        held[held] = self._cells[k[held]] == cells[held]
+        k, rows = k[held], rows[held]
+        first = self._start[k]
+        count = self._start[k + 1] - first
+        owners.append(np.repeat(query[narrow][rows], count))
+        boxes.append(
+            self._box[
+                np.arange(int(count.sum()))
+                - np.repeat(np.cumsum(count) - count, count)
+                + np.repeat(first, count)
+            ]
+        )
+        owners.append(np.repeat(query, len(self._always)))
+        boxes.append(np.tile(self._always, len(query)))
+        key = np.unique(np.concatenate(owners) * self._boxes + np.concatenate(boxes))
+        return key // self._boxes, key % self._boxes
 
 
 def _tags(element: ET.Element) -> dict[str, str]:
