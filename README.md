@@ -64,7 +64,10 @@ Lanelet2 map, `ctx.map.drivable_extent(points, headings)` also says how far the 
 vehicle drives on reaches to the left and to the right of each point, square to its heading.
 That road is every `road`, `highway` or `road_shoulder` lanelet (or one with
 `participant:vehicle=yes`), whichever way it runs, taken as one. A bicycle lane or a walkway is
-not part of it. A policy uses it to keep to the road. CARLA ground truth arrives in
+not part of it. A policy uses it to keep to the road. A process reads each map set once:
+every servicer on the same map shares one read-only `ctx.map`
+(`MapFiles.shared`), and at most `CARLA_DRIVER_INTERFACE_SHARED_MAPS` sets (default 2;
+`0` keeps none) stay open, the least recently used let go first. CARLA ground truth arrives in
 `ctx.renderer_data` (`None` when an alpasim runtime drives the policy). A light's arrow
 lamps lit green ride beside its round lamp's state: `ego_traffic_light_green_arrows` for the
 light that governs the ego, `TrafficLight.green_arrows` (and `StopLine.green_arrows`) for
