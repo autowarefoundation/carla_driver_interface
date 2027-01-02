@@ -21,15 +21,31 @@ OpenDRIVE. Its lights are found on the map instead (:class:`_GivenLanelet2`):
 each stop point lies on a lanelet, and the light is the traffic-light
 regulatory element of the first lanelet on or ahead of it that carries one.
 Its ``local_x`` / ``local_y`` must be the ``local`` frame.
+
+Reading a city's Lanelet2 map takes seconds and, while it is read, hundreds of
+megabytes. A process that serves several drivers on one map -- a runtime with a
+servicer per scenario document -- opens it with :meth:`MapFiles.shared`, which
+reads each set once and hands every caller the same :class:`MapFiles`:
+
+* One per set and format, keyed by the identity of the files it is read from
+  (:func:`_set_key`), so a set written again in place is read again.
+* At most :func:`shared_maps_size` of them (:data:`SHARED_MAPS_ENV`), the
+  least recently used let go first.
+* A shared :class:`MapFiles` is read-only: nothing in it changes after it is
+  opened but the memo of stop points it has resolved, which is safe to share.
+* An open that fails is not kept: the next one asking tries again.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import math
+import os
+import threading
 import xml.etree.ElementTree as ET
-from collections import defaultdict
-from collections.abc import Iterable
+from collections import OrderedDict, defaultdict
+from collections.abc import Hashable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,7 +53,22 @@ import numpy as np
 
 from .protocol import TrafficLight, TrafficLightArrow, TrafficLightState
 
-__all__ = ["MapFiles", "StopLine"]
+__all__ = [
+    "DEFAULT_SHARED_MAPS",
+    "MapFiles",
+    "SHARED_MAPS_ENV",
+    "StopLine",
+    "shared_maps_size",
+]
+
+logger = logging.getLogger(__name__)
+
+#: How many map sets :meth:`MapFiles.shared` keeps open; ``0`` keeps none.
+SHARED_MAPS_ENV = "CARLA_DRIVER_INTERFACE_SHARED_MAPS"
+#: :data:`SHARED_MAPS_ENV` when it is unset. Small: a city map's lanelets are
+#: of the order of a hundred megabytes, and a process rarely drives on more
+#: than a map or two at once.
+DEFAULT_SHARED_MAPS = 2
 
 _MANIFEST_FILE = "manifest.json"
 
@@ -146,13 +177,26 @@ class MapFiles:
         #: The Lanelet2 map's lanelets, read when :meth:`drivable_extent` first
         #: asks (the given map's, else roadgen's conversion).
         self._geometry: _GivenLanelet2 | None = self._given
+        self._geometry_lock = threading.Lock()
 
     @classmethod
     def open(
         cls, map_dir: str | Path, map_id: str, format: str = "lanelet2"
     ) -> MapFiles:
-        """The set ``map_id`` under ``map_dir``."""
+        """The set ``map_id`` under ``map_dir``, opened for this caller alone."""
         return cls(Path(map_dir) / map_id, format)
+
+    @classmethod
+    def shared(
+        cls, map_dir: str | Path, map_id: str, format: str = "lanelet2"
+    ) -> MapFiles:
+        """The set ``map_id`` under ``map_dir``, opened once in this process.
+
+        Every caller asking for the same set in the same format while it is
+        held gets the same :class:`MapFiles`; see the module docstring. Raises
+        as :meth:`open` does, and keeps nothing when it does.
+        """
+        return _shared_maps.get(Path(map_dir) / map_id, format)
 
     def stop_lines(self, lights: Iterable[TrafficLight]) -> list[StopLine]:
         """Each light's stop points as stop lines in this format, in arrival order."""
@@ -241,7 +285,10 @@ class MapFiles:
                     f"map {self.map_id!r} is open as {self.format!r}; the drivable "
                     "extent reads its Lanelet2 map: open it with format='lanelet2'"
                 )
-            self._geometry = _GivenLanelet2(self.path)
+            # A shared set may be asked from several threads at once: read once.
+            with self._geometry_lock:
+                if self._geometry is None:
+                    self._geometry = _GivenLanelet2(self.path)
         return self._geometry
 
     def _ids(self, ir_id: str, role: str | None = None) -> tuple[str, ...]:
@@ -278,6 +325,120 @@ def _trace_refs(trace: dict) -> dict[str, list[tuple[str, str | None]]]:
         ref = str(link["ref"]).split(":", 1)[-1]
         refs[link["ir"]].append((ref, link.get("role")))
     return refs
+
+
+def shared_maps_size() -> int:
+    """How many map sets :meth:`MapFiles.shared` keeps (:data:`SHARED_MAPS_ENV`).
+
+    Raises:
+        ValueError: Naming the variable, when it is not a whole number >= 0.
+    """
+    text = os.environ.get(SHARED_MAPS_ENV, "").strip()
+    if not text:
+        return DEFAULT_SHARED_MAPS
+    try:
+        size = int(text)
+    except ValueError:
+        size = -1
+    if size < 0:
+        raise ValueError(f"{SHARED_MAPS_ENV} must be a whole number >= 0, got {text!r}")
+    return size
+
+
+def _file_identity(path: Path) -> tuple[str, int, int, int, int]:
+    """What *path* is now -- ``(real path, device, inode, size, mtime)``: an
+    edited or replaced file has another.
+
+    Raises:
+        OSError: If there is no such file.
+    """
+    stat = path.stat()
+    return (
+        str(path.resolve()),
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+    )
+
+
+def _set_key(directory: Path, format: str) -> Hashable:
+    """What decides the :class:`MapFiles` of *directory* in *format*: the format
+    and the identity of each file the constructor reads (the manifest, the IR,
+    the read trace, and the format's map and trace).
+
+    Raises:
+        OSError, ValueError, KeyError, TypeError: If the set cannot be opened
+            in *format*; :class:`MapFiles` itself says why.
+    """
+    manifest_path = directory / _MANIFEST_FILE
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    written = manifest["formats"][format]
+    files = (
+        manifest_path,
+        directory / manifest["ir"],
+        directory / manifest["read_trace"],
+        directory / written["path"],
+        directory / written["trace"],
+    )
+    return (format, tuple(_file_identity(f) for f in files))
+
+
+class _SharedMaps:
+    """Opened map sets by :func:`_set_key`, the most recently used last.
+
+    One lock is held while a set is opened, so threads asking for the same one
+    wait for a single read. Those asking for different sets wait for each
+    other too, which costs little: parsing the XML holds the GIL.
+    """
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[Hashable, MapFiles] = OrderedDict()
+        self._lock = threading.Lock()
+        if hasattr(os, "register_at_fork"):
+            # A lock another thread held when the process forked would never
+            # be released in the child.
+            os.register_at_fork(after_in_child=self._renew_lock)
+
+    def _renew_lock(self) -> None:
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def get(self, directory: Path, format: str) -> MapFiles:
+        """The set at *directory* in *format*, opened when it is not held.
+
+        The least recently used set is let go before another is opened, not
+        after, so that no more than :func:`shared_maps_size` are ever held.
+        """
+        size = shared_maps_size()
+        try:
+            key = _set_key(directory, format)
+        except (OSError, ValueError, KeyError, TypeError):
+            # Not a set that opens in this format: let the constructor say why.
+            return MapFiles(directory, format)
+        with self._lock:
+            held = self._entries.get(key)
+            if held is not None:
+                self._entries.move_to_end(key)
+                return held
+            while self._entries and len(self._entries) >= size:
+                self._entries.popitem(last=False)
+            map_files = MapFiles(directory, format)
+            if size:
+                self._entries[key] = map_files
+            logger.info("opened map %s from %s", map_files.map_id, directory)
+            return map_files
+
+    def clear(self) -> None:
+        """Let every set go."""
+        with self._lock:
+            self._entries.clear()
+
+
+#: The process's shared map sets (:meth:`MapFiles.shared`).
+_shared_maps = _SharedMaps()
 
 
 class _GivenLanelet2:
@@ -363,8 +524,18 @@ class _GivenLanelet2:
                 for outline, _, _ in self.lanelets.values()
             ]
         ).reshape(-1, 4)
+        #: The drivable lanelets and their outlines' boxes, as :attr:`_boxes`.
+        self._drivable_ids = [i for i in self._ids if i in self.drivable]
+        self._drivable_box = np.array(
+            [
+                [*self.lanelets[i][0].min(axis=0), *self.lanelets[i][0].max(axis=0)]
+                for i in self._drivable_ids
+            ]
+        ).reshape(-1, 4)
         #: A light's stop point -> its lanelets and light elements; the points do
-        #: not move, and every step asks again.
+        #: not move, and every step asks again. The one thing that changes after
+        #: the map is read; each entry is worked out from the map alone, so two
+        #: threads filling one in at once write the same.
         self._resolved: dict[
             tuple[float, float], tuple[tuple[str, ...], tuple[str, ...]]
         ] = {}
@@ -399,7 +570,7 @@ class _GivenLanelet2:
             [[x - reach_m * nx, y - reach_m * ny], [x + reach_m * nx, y + reach_m * ny]]
         )
         lo_box, hi_box = ends.min(axis=0), ends.max(axis=0)
-        b = self._drivable_boxes()
+        b = self._drivable_box
         near = np.flatnonzero(
             (b[:, 0] <= hi_box[0])
             & (lo_box[0] <= b[:, 2])
@@ -424,18 +595,6 @@ class _GivenLanelet2:
             if lo - _TOUCH_M <= 0.0 <= hi + _TOUCH_M:
                 return max(lo, -reach_m), min(hi, reach_m)
         return 0.0, 0.0
-
-    def _drivable_boxes(self) -> np.ndarray:
-        """The drivable lanelets' outlines' boxes, as :attr:`_boxes` holds all of them."""
-        if not hasattr(self, "_drivable_ids"):
-            self._drivable_ids = [i for i in self._ids if i in self.drivable]
-            self._drivable_box = np.array(
-                [
-                    [*self.lanelets[i][0].min(axis=0), *self.lanelets[i][0].max(axis=0)]
-                    for i in self._drivable_ids
-                ]
-            ).reshape(-1, 4)
-        return self._drivable_box
 
     def _start(self, lanelet: str) -> np.ndarray:
         outline = self.lanelets[lanelet][0]

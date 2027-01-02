@@ -31,7 +31,7 @@ import logging
 import pickle
 import threading
 import time
-from typing import Any, Dict, Literal, Optional, get_args
+from typing import Any, Dict, Literal, Optional, Tuple, get_args
 
 import grpc
 import numpy as np
@@ -109,8 +109,10 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
         self._mode = mode
         self._sessions: Dict[str, SessionState] = {}
         self._sessions_lock = threading.Lock()
-        #: Opened map sets by ``map_id``; a map does not change under its id.
-        self._maps: Dict[str, MapFiles] = {}
+        #: The map set the last step named, by ``map_id``; a map does not
+        #: change under its id. The set itself is shared process-wide
+        #: (:meth:`MapFiles.shared`): servicers on one map read it once.
+        self._current_map: Optional[Tuple[str, MapFiles]] = None
 
     # -- session lifecycle -----------------------------------------------------
 
@@ -440,18 +442,17 @@ class EgodriverServicer(EgodriverServiceServicer, CarlaVehicleServiceServicer):
         self._driver.on_frame(session, frame)
 
     def _map(self, renderer_data: Optional[CarlaRendererData]) -> Optional[MapFiles]:
-        """The map set *renderer_data* names, opened once per id."""
+        """The map set *renderer_data* names, shared with every servicer on it."""
         map_dir = self._driver.map_dir
         if map_dir is None or renderer_data is None or not renderer_data.map_id:
             return None
         map_id = renderer_data.map_id
-        with self._sessions_lock:
-            if map_id not in self._maps:
-                self._maps[map_id] = MapFiles.open(
-                    map_dir, map_id, self._driver.map_format
-                )
-                logger.info("opened map %s from %s", map_id, map_dir)
-            return self._maps[map_id]
+        current = self._current_map
+        if current is not None and current[0] == map_id:
+            return current[1]
+        map_files = MapFiles.shared(map_dir, map_id, self._driver.map_format)
+        self._current_map = (map_id, map_files)
+        return map_files
 
     def _require_session(
         self, request: Message, context: grpc.ServicerContext
